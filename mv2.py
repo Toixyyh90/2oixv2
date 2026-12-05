@@ -45,8 +45,18 @@ CFG = dict(min_strength=5, rsi_max=80.0,
            reg_altrel=-1.5,     # +1 if the median alt is this many pts behind BTC on 24h
            reg_usdt_dom=0.3,    # +1 if USDT dominance rose this many pts in 24h (needs ~1 day of built history)
            reg_reduced=2,       # score >= this: half size
-           reg_no_trade=3,      # score >= this: no new entries
-           reg_reduced_risk=0.5)# size multiplier in reduced mode
+           reg_no_trade=4,      # score >= this: no new entries (EXTREME only: deep BTC crash + dead breadth
+                                #   + weak alts + USDT dominance rising). Live evidence Dec 5: blocking at
+                                #   score 3 refused MEMEUSDT, which then ran +30%. Backtest agreed: the
+                                #   deepest-red days produced the BEST bounce trades (+1.77%/trade, n=12).
+           reg_reduced_risk=0.5,# size multiplier in reduced mode
+           reg_exc_strength=8,  # exceptional signals (strength >= this) still enter at reduced size
+                                #   even on no_trade days: a truly exceptional setup is never skipped
+           # intra-day recovery: the market can turn mid-day, so the gate must unlock too.
+           # each recovery signal REMOVES one risk point (re-evaluated every 5 min and on every signal):
+           rec_btc_bounce=1.5,  # BTC bounced this % off its 24h low
+           rec_breadth1h=0.45,  # this share of all USDT pairs green on the 1-hour change
+           rec_btc1h=0.0)       # BTC 1-hour change >= this = stabilizing
 FEES = 2 * CFG["fee"]
 
 START_EQUITY = float(os.environ.get("PAPER_EQUITY", "100"))   # the $100 paper experiment
@@ -110,6 +120,16 @@ def read_market():
     med = statistics.median(alts) if alts else 0.0
     altrel = med - btc24
     total_vol = sum(float(t["quoteVolume"]) for t in usdt)
+    btc_low24 = btc_last = None
+    for t in usdt:
+        if t["symbol"] == "BTCUSDT": btc_low24, btc_last = float(t["lowPrice"]), float(t["lastPrice"])
+    btc1h = breadth1h = None
+    try:
+        t1 = get("/api/v3/ticker", windowSize="1h")
+        ch1 = {x["symbol"]: float(x["priceChangePercent"]) for x in t1 if x["symbol"].endswith("USDT")}
+        btc1h = ch1.get("BTCUSDT")
+        breadth1h = sum(1 for v in ch1.values() if v > 0) / max(1, len(ch1))
+    except Exception: pass
     day = time.strftime("%Y-%m-%d", time.gmtime())
     S["vol_days"][day] = total_vol
     S["vol_days"] = dict(sorted(S["vol_days"].items())[-8:])
@@ -126,8 +146,10 @@ def read_market():
     except Exception:
         pass  # dominance is a bonus signal; never let it break the regime read
     save()
+    btc_bounce = (btc_last / btc_low24 - 1) * 100 if btc_low24 else None
     return dict(btc24=btc24, breadth=breadth, med=med, altrel=altrel, volr=volr,
-                usdt_dom=usdt_dom, btc_dom=btc_dom, dom_rising=dom_rising)
+                usdt_dom=usdt_dom, btc_dom=btc_dom, dom_rising=dom_rising,
+                btc1h=btc1h, breadth1h=breadth1h, btc_bounce=btc_bounce)
 
 def score_regime(f):
     score, why = 0, []
@@ -137,15 +159,39 @@ def score_regime(f):
     if f["altrel"] < CFG["reg_altrel"]: score += 1; why.append("العملات أضعف من البيتكوين")
     if f.get("dom_rising") is not None and f["dom_rising"] > CFG["reg_usdt_dom"]:
         score += 1; why.append("السيولة بتتحول لـUSDT")
+    rec = []
+    if f.get("btc_bounce") is not None and f["btc_bounce"] >= CFG["rec_btc_bounce"]:
+        score -= 1; rec.append(f"BTC ارتد {f['btc_bounce']:+.1f}% من قاع اليوم")
+    if f.get("breadth1h") is not None and f["breadth1h"] >= CFG["rec_breadth1h"]:
+        score -= 1; rec.append(f"{f['breadth1h']*100:.0f}% من العملات خضرا في آخر ساعة")
+    if f.get("btc1h") is not None and f["btc1h"] >= CFG["rec_btc1h"]:
+        score -= 1; rec.append("BTC استقر في آخر ساعة")
+    score = max(0, score)
     state = "no_trade" if score >= CFG["reg_no_trade"] else ("reduced" if score >= CFG["reg_reduced"] else "trade")
+    if rec: why = why + ["تحسن: " + "، ".join(rec)]
     return score, state, why
+
+RANK = {"trade": 0, "reduced": 1, "no_trade": 2}
+def apply_regime(score, raw, why, detail):
+    """Hysteresis: improvements apply IMMEDIATELY (never miss the turn); deteriorations need two
+    consecutive readings (~10 min) so a single noisy snapshot can't flip the gate back and forth."""
+    cur = REGIME.get("state", "trade")
+    if RANK[raw] <= RANK[cur]:
+        state, pending = raw, None
+    else:
+        if REGIME.get("pending") == raw:
+            state, pending = raw, None
+        else:
+            state, pending = cur, raw
+            why = why + [f"تدهور قيد التأكيد ({REG_AR[raw]})"]
+    REGIME.update(score=score, state=state, pending=pending, detail=detail, ts=time.time(),
+                  note="، ".join(why) if why else "سوق طبيعي")
 
 def refresh_regime():
     try:
         f = read_market()
-        score, state, why = score_regime(f)
-        REGIME.update(score=score, state=state, detail=f, ts=time.time(),
-                      note="، ".join(why) if why else "سوق طبيعي")
+        score, raw, why = score_regime(f)
+        apply_regime(score, raw, why, f)
     except Exception as e:
         health["last_error"] = repr(e)  # fail-open: keep the last reading (default: trade)
 def regime_loop():
@@ -202,17 +248,22 @@ def try_enter(a):
     if S["day_start_equity"] and S["equity"] / S["day_start_equity"] - 1 <= CFG["daily_loss"]: return skip(sym, "حد الخسارة اليومية")
     if len(S["positions"]) >= CFG["max_pos"]: return skip(sym, "أقصى عدد صفقات مفتوحة")
     if any(p["sym"] == sym for p in S["positions"]): return skip(sym, "العملة عندها صفقة مفتوحة")
-    if regime_blocked(): return skip(sym, f"قراءة السوق: {REG_AR['no_trade']} ({REGIME['note']})")
+    if time.time() - REGIME.get("ts", 0) > 120: refresh_regime()   # fresh read on every signal
+    exceptional = (a.get("strength") or 0) >= CFG["reg_exc_strength"]
+    if regime_blocked() and not exceptional:
+        return skip(sym, f"قراءة السوق: {REG_AR['no_trade']} ({REGIME['note']})")
     if not spread_ok(sym): return skip(sym, "السبريد واسع")
     entry = live_price(sym)          # honest paper fill: the live price when MV2 reacts, not the alert price
     why_not = chart_gate(sym, entry)
     if why_not: return skip(sym, why_not)
     mult = regime_size_mult()
+    if regime_blocked() and exceptional: mult = CFG["reg_reduced_risk"]  # exceptional signal on a no_trade day
     notional = S["equity"] * CFG["risk_frac"] * mult / abs(CFG["sl"])
     pos = {"sym": sym, "entry": entry, "notional": notional, "ts": time.time(), "peak": entry,
            "sl": entry * (1 + CFG["sl"]), "strength": a.get("strength"), "regime": REGIME["state"]}
     S["positions"].append(pos); health["entries"] += 1; save()
-    mode = "" if mult == 1.0 else f" | ⚠️ سوق ضعيف: حجم مخفّض ({REGIME['note']})"
+    if regime_blocked(): mode = f" | ⭐ إشارة استثنائية، دخلت بحجم مخفّض رغم سوق بدون تداول ({REGIME['note']})"
+    else: mode = "" if mult == 1.0 else f" | ⚠️ سوق ضعيف: حجم مخفّض ({REGIME['note']})"
     send(f"📥 صفقة تجريبية: {sym[:-4]}/USDT عند {fmt_price(entry)}\n"
          f"⭐ قوة {a.get('strength')}/10 | وقف {fmt_price(pos['sl'])} (-4%)، وبعد +3% وقف متحرك بيسيب الربح يكبر | حجم ${notional:.0f} (مخاطرة {mult*1:.1f}%){mode}")
     return True, "دخلت"
