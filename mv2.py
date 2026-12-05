@@ -1,6 +1,14 @@
 #!/usr/bin/env python3
-"""MV2 paper trader v2. Receives 🚀 alerts from MV1 over HTTP and simulates trades at REAL live Binance prices.
+"""MV2 paper trader v2.3. Receives 🚀 alerts from MV1 over HTTP and simulates trades at REAL live Binance prices.
 PAPER ONLY: no exchange keys, no real orders, no real money. The point is to measure the strategy for 2-3 weeks.
+
+v2.3 (Dec 5): full command set on MV2's own bot: /balance /status /positions /history /pnl /market /stats
+/settings /pause /resume /reset (two-step, never accidental) /start /help, plus a reply keyboard.
+v2.2: MV2 polls its OWN Telegram bot token (separate bot from MV1), 409-safe.
+
+v2.1 (Dec 5, live evidence): the HTTP server is threaded, and a real burst of 27 MV1 alerts produced 8
+concurrent entries although max_pos=3 (8 threads passed the position-count check together). Entries are
+now serialized with a lock. /summary also shows live price and unrealized % for each open position.
 
 v2 changes (all thresholds chosen from backtests on 165 real MV1 alerts, Dec 2026, fees included):
 - Exits: trailing stop instead of a fixed +6% target. Hard stop -4%; once the position peaks +3% or more,
@@ -8,7 +16,7 @@ v2 changes (all thresholds chosen from backtests on 165 real MV1 alerts, Dec 202
 - Market-regime layer: reads BTC trend, market breadth, alt-vs-BTC strength, market volume trend and
   USDT/BTC dominance, then decides trade / reduced size / no-trade. Regime is logged on every entry, skip
   and daily summary so the live paper run can validate it.
-Env: TELEGRAM_BOT_TOKEN (same bot as MV1; MV2 only SENDS messages, never polls), TELEGRAM_CHAT_ID,
+Env: TELEGRAM_BOT_TOKEN (MV2's OWN bot token, a separate bot from MV1), TELEGRAM_CHAT_ID,
      MV2_SECRET (shared secret in the webhook path), PORT (Railway), PAPER_EQUITY (default 1000).
 """
 import os, json, time, threading, statistics
@@ -62,7 +70,8 @@ FEES = 2 * CFG["fee"]
 START_EQUITY = float(os.environ.get("PAPER_EQUITY", "100"))   # the $100 paper experiment
 S = {"equity": START_EQUITY, "positions": [], "closed": [], "skips": [],
      "day": "", "day_start_equity": 0.0, "consec_sl": 0, "pause_until": 0.0, "last_report": "",
-     "vol_days": {}, "dom_hist": [], "start_ts": 0.0, "start_equity": START_EQUITY, "legacy": None}
+     "vol_days": {}, "dom_hist": [], "start_ts": 0.0, "start_equity": START_EQUITY, "legacy": None,
+     "tg_offset": 0, "paused": False}
 health = {"started": time.time(), "alerts_in": 0, "entries": 0, "last_error": ""}
 REGIME = {"score": 0, "state": "trade", "detail": {}, "ts": 0.0, "note": "لم يُقرأ بعد"}
 
@@ -92,15 +101,187 @@ def ensure_experiment():
     S["consec_sl"] = 0; S["pause_until"] = 0.0; S["day"] = ""; S["day_start_equity"] = 0.0
     save()
 
-def send(text):
-    """MV2 only sends; it never polls getUpdates, so it can share MV1's bot token safely."""
+def send(text, menu=False):
+    """Sends from MV2's own bot. menu=True attaches the persistent reply keyboard."""
     if not TOKEN or not CHAT_ID: print("[MV2]", text); return
+    p = {"chat_id": CHAT_ID, "text": text, "disable_web_page_preview": True}
+    if menu: p["reply_markup"] = MENU
     try:
         requests.post(f"https://api.telegram.org/bot{TOKEN}/sendMessage",
-                      json={"chat_id": CHAT_ID, "text": text, "disable_web_page_preview": True}, timeout=15)
+                      json=p, timeout=15)
     except Exception as e: health["last_error"] = repr(e)
 
 def fmt_price(p): return f"{p:.8g}"
+
+# ---------- own-bot commands (MV2's own token, own polling) ----------
+MENU = {"keyboard": [["💰 الرصيد", "📊 الحالة"], ["📈 الصفقات", "📉 السوق", "💵 الأرباح"], ["⏸ إيقاف", "▶️ تشغيل", "❓ الأوامر"]],
+        "resize_keyboard": True, "is_persistent": True}
+BTN = {"💰 الرصيد": "/balance", "📊 الحالة": "/status", "📈 الصفقات": "/positions", "📉 السوق": "/market",
+       "💵 الأرباح": "/pnl", "⏸ إيقاف": "/pause", "▶️ تشغيل": "/resume", "❓ الأوامر": "/help"}
+HELP = ("أنا MV2: تداول ورقي تجريبي من تنبيهات MV1، بدون فلوس حقيقية. الأوامر:\n"
+        "/balance الرصيد والصفقات المفتوحة باختصار\n/status الحالة الكاملة (ملخص + تشغيل)\n"
+        "/positions الصفقات المفتوحة بأسعارها الحالية\n/history آخر الصفقات المقفولة\n"
+        "/pnl أرباح اليوم ومن بداية التجربة\n/market قراءة السوق الحالية وشنو بتسمح بيه\n"
+        "/stats إحصائيات: نسبة الربح، متوسط الصفقة، أحسن وأسوأ صفقة\n/settings الإعدادات الحالية (الحدود والأحجام)\n"
+        "/pause إيقاف الدخول في صفقات جديدة (المفتوحة بتكمل عادي)\n/resume رجوع الدخول\n"
+        "/reset بداية تجربة جديدة من $100 (بيطلب تأكيد)")
+
+def tg(method, **params):
+    r = requests.post(f"https://api.telegram.org/bot{TOKEN}/{method}", json=params, timeout=40)
+    return r.json(), r.status_code
+
+def positions_text():
+    if not S["positions"]: return "📈 ما في صفقات مفتوحة دلوقتي."
+    return "📈 الصفقات المفتوحة (ورقية):\n" + "\n".join(positions_lines())
+
+def history_text():
+    if not S["closed"]: return "لسه ما قفلت أي صفقة من بداية التجربة."
+    ar = {"sl": "🔴 وقف خسارة", "trail": "🟢 وقف متحرك", "time": "⏱ انتهاء الوقت"}
+    lines = [f"📜 آخر {min(10, len(S['closed']))} صفقات مقفولة (من {len(S['closed'])}):"]
+    for c in S["closed"][-10:]:
+        lines.append(f"  · {c['sym'][:-4]}: {fmt_price(c['entry'])} → {fmt_price(c['exit'])} | {c['pnl']:+.2f}$ ({c['pnl_pct']:+.1f}%) | {ar.get(c['why'], c['why'])}")
+    return "\n".join(lines)
+
+def pnl_text():
+    roll_day()
+    todays = [c for c in S["closed"] if datetime.fromtimestamp(c["ts_exit"], TZ).strftime("%Y-%m-%d") == S["day"]]
+    today_pnl = sum(c["pnl"] for c in todays)
+    start_eq = S.get("start_equity", START_EQUITY)
+    total = S["equity"] - start_eq; pct = 100 * total / max(1e-9, start_eq)
+    lines = [f"💵 نتيجة اليوم: {today_pnl:+.2f}$ ({len(todays)} صفقة مقفولة)",
+             f"من بداية التجربة: {total:+.2f}$ ({pct:+.1f}% بعد الرسوم)"]
+    if S["positions"]:
+        up = 0.0; ok = False
+        for p in S["positions"]:
+            try:
+                lp = live_price(p["sym"]); up += p["notional"] * (lp / p["entry"] - 1 - FEES); ok = True
+            except Exception: pass
+        if ok: lines.append(f"المفتوحة الآن (تقريبي بعد الرسوم): {up:+.2f}$")
+    return "\n".join(lines)
+
+def market_text():
+    age = int(time.time() - REGIME.get("ts", 0)) if REGIME.get("ts") else -1
+    how = {"trade": "دخول بحجم كامل", "reduced": "دخول بنصف حجم",
+           "no_trade": "بدون دخول جديد (الإشارات الاستثنائية 8/10+ بتدخل نصف حجم)"}[REGIME["state"]]
+    seen = f"آخر قراءة من {age} ثانية" if age >= 0 else "لم تُقرأ بعد"
+    return (f"📉 قراءة السوق: {REG_AR[REGIME['state']]} (درجة {REGIME['score']})\n{REGIME['note']}\n"
+            f"الوضع ده يعني: {how}.\n{seen}، وبتتجدد كل 5 دقايق ومع كل إشارة جديدة.")
+
+def stats_text():
+    cl = S["closed"]
+    if not cl: return "📊 لسه ما قفلت صفقات، الإحصائيات بتبدأ مع أول قفلة."
+    wins = [c for c in cl if c["pnl"] > 0]; losses = [c for c in cl if c["pnl"] <= 0]
+    lines = [f"📊 إحصائيات التجربة ({len(cl)} صفقة مقفولة):",
+             f"رابحة: {len(wins)} ({100*len(wins)/len(cl):.0f}%) | خاسرة: {len(losses)}"]
+    if wins: lines.append(f"متوسط الرابحة: {sum(c['pnl'] for c in wins)/len(wins):+.2f}$")
+    if losses: lines.append(f"متوسط الخاسرة: {sum(c['pnl'] for c in losses)/len(losses):+.2f}$")
+    ar = {"sl": "وقف خسارة", "trail": "وقف متحرك", "time": "انتهاء وقت"}
+    by = {}
+    for c in cl: by.setdefault(c["why"], [0, 0.0]); by[c["why"]][0] += 1; by[c["why"]][1] += c["pnl"]
+    lines.append("حسب سبب القفل: " + " | ".join(f"{ar.get(k, k)}: {v[0]} ({v[1]:+.2f}$)" for k, v in by.items()))
+    best = max(cl, key=lambda c: c["pnl"]); worst = min(cl, key=lambda c: c["pnl"])
+    lines.append(f"أحسن صفقة: {best['sym'][:-4]} {best['pnl']:+.2f}$ | أسوأ صفقة: {worst['sym'][:-4]} {worst['pnl']:+.2f}$")
+    return "\n".join(lines)
+
+def settings_text():
+    c = CFG
+    return ("\n".join([
+        "⚙️ إعدادات MV2 الحالية:",
+        f"أقل قوة إشارة: {c['min_strength']}/10 | أقصى RSI: {c['rsi_max']:.0f}",
+        f"وقف الخسارة: {c['sl']*100:.0f}% | الوقف المتحرك: بيتفعل بعد +{c['trail_act']:.0f}% وبيحمي 75% من القمة",
+        f"أقصى مدة للصفقة: {c['time_stop_min']} دقيقة | مخاطرة الصفقة: {c['risk_frac']*100:.1f}% من الرصيد ({c['reg_reduced_risk']*100:.1f}% في السوق الضعيف)",
+        f"أقصى صفقات مفتوحة: {c['max_pos']} | حد الخسارة اليومية: {c['daily_loss']*100:.0f}%",
+        f"قراءة السوق: حجم مخفّض من {c['reg_reduced']} نقاط، بدون تداول من {c['reg_no_trade']} | الاستثنائية بتدخل من قوة {c['reg_exc_strength']}/10",
+        "ورقي فقط، بدون فلوس حقيقية."]))
+
+RESET_REQ = {"ts": 0.0}
+
+def do_reset():
+    """Fresh $100 experiment. The old record is archived into S['legacy'], never deleted."""
+    old_closed = len(S.get("closed", []))
+    old_pnl = sum(c.get("pnl", 0) for c in S.get("closed", []))
+    if old_closed or S.get("positions") or S.get("skips"):
+        S["legacy"] = {"closed": old_closed, "pnl": round(old_pnl, 2),
+                       "note": "سجل التجربة السابقة قبل إعادة البداية اليدوية"}
+    S["equity"] = START_EQUITY; S["positions"] = []; S["closed"] = []; S["skips"] = []
+    S["start_ts"] = time.time(); S["start_equity"] = START_EQUITY
+    S["consec_sl"] = 0; S["pause_until"] = 0.0; S["paused"] = False; S["day"] = ""; S["day_start_equity"] = 0.0
+    save()
+
+def balance_text():
+    roll_day()
+    start_eq = S.get("start_equity", START_EQUITY)
+    chg = S["equity"] - start_eq; pct = 100 * chg / max(1e-9, start_eq)
+    started = datetime.fromtimestamp(S["start_ts"], TZ).strftime("%Y-%m-%d %H:%M") if S.get("start_ts") else "؟"
+    lines = [f"💰 رصيد MV2: ${S['equity']:.2f} ({chg:+.2f}$، {pct:+.1f}% بعد الرسوم) | التجربة بدأت {started}",
+             f"قراءة السوق: {REG_AR[REGIME['state']]} ({REGIME['note']})"]
+    if S["positions"]:
+        lines.append("مفتوحة الآن:"); lines += positions_lines()
+    else:
+        lines.append("مفتوحة الآن: لا شيء")
+    return "\n".join(lines)
+
+def status_text():
+    up = int((time.time() - health["started"]) / 60)
+    t = summary() + (f"\n⚙️ تشغيل: {up} دقيقة | تنبيهات وصلت: {health['alerts_in']} | دخلت: {health['entries']} | اتخطّت: {len(S['skips'])}"
+                     + (f"\nآخر خطأ: {health['last_error']}" if health["last_error"] else ""))
+    return t
+
+def handle_tg_message(msg):
+    """One incoming message to MV2's own bot -> (reply text, attach menu) or None to stay silent."""
+    txt = (msg.get("text") or "").strip()
+    if not txt or str(msg.get("chat", {}).get("id")) != str(CHAT_ID): return None
+    txt = BTN.get(txt, txt)
+    parts = txt.split(); cmd = parts[0].split("@")[0].lower()
+    if cmd in ("/start", "/help"): return HELP, True
+    if cmd in ("/balance", "/mv2"): return balance_text(), True
+    if cmd == "/status": return status_text(), True
+    if cmd in ("/positions", "/pos"): return positions_text(), True
+    if cmd == "/history": return history_text(), True
+    if cmd == "/pnl": return pnl_text(), True
+    if cmd == "/market": return market_text(), True
+    if cmd == "/stats": return stats_text(), True
+    if cmd == "/settings": return settings_text(), True
+    if cmd == "/pause":
+        S["paused"] = True; save()
+        return "⏸ اتوقف الدخول في صفقات جديدة. الصفقات المفتوحة بتتدبر نفسها عادي (وقف/تتبع/وقت).", True
+    if cmd == "/resume":
+        S["paused"] = False; save()
+        return "▶️ رجع يدخل صفقات جديدة.", True
+    if cmd == "/reset":
+        if len(parts) > 1 and parts[1] == "تأكيد":
+            if time.time() - RESET_REQ["ts"] < 120:
+                RESET_REQ["ts"] = 0.0; do_reset()
+                return f"🔄 بدأت تجربة جديدة من ${START_EQUITY:.0f}. السجل القديم محفوظ في الأرشيف.", True
+            return "انتهت مهلة التأكيد. لو لسه عايزة إعادة البداية، ابعت /reset من جديد.", True
+        RESET_REQ["ts"] = time.time()
+        return (f"⚠️ إعادة البداية بتمسح التجربة الحالية (الصفقات المفتوحة والمقفولة) وتبدأ من ${START_EQUITY:.0f} جداد. "
+                "السجل القديم بينحفظ كأرشيف.\nلو متأكدة، ابعت خلال دقيقتين:\n/reset تأكيد"), True
+    return HELP, True
+
+def tg_poll():
+    """Polls MV2's OWN bot token only. 409 = another instance is polling (old container during a redeploy):
+    back off and retry, never crash. The trade loops keep running either way."""
+    if not TOKEN or not CHAT_ID: return
+    offset = S.get("tg_offset", 0)
+    if not offset:   # fresh state: skip the backlog so old messages don't get answered twice
+        try:
+            r, _ = tg("getUpdates", offset=-1, timeout=0)
+            if r.get("result"): offset = r["result"][-1]["update_id"]
+        except Exception: pass
+    while True:
+        try:
+            r, code = tg("getUpdates", offset=offset + 1, timeout=30)
+            if code == 409:
+                time.sleep(10); continue
+            for u in r.get("result", []):
+                offset = u["update_id"]
+                if "message" in u:
+                    out = handle_tg_message(u["message"])
+                    if out: send(out[0], menu=out[1])
+            S["tg_offset"] = offset; save()
+        except Exception as e:
+            health["last_error"] = f"tg poll: {e!r}"; time.sleep(5)
 def today(): return datetime.now(TZ).strftime("%Y-%m-%d")
 
 def roll_day():
@@ -236,8 +417,16 @@ def chart_gate(sym, price):
     if active < CFG["gate_active"]: return f"عملة ميتة: {active}/60 دقيقة فيها تداول"
     return None
 
+ENTRY_LOCK = threading.Lock()
+
 def try_enter(a):
-    """a = alert payload from MV1. Returns (entered: bool, reason: str)."""
+    """a = alert payload from MV1. Returns (entered: bool, reason: str).
+    Serialized: the HTTP server handles alerts on threads, and a burst of simultaneous alerts
+    must not pass the max-positions check together (happened live on Dec 5: 8 entries, max 3)."""
+    with ENTRY_LOCK:
+        return _try_enter(a)
+
+def _try_enter(a):
     roll_day()
     if a.get("type") != "pump_first" or a.get("dir") != "up": return False, "ليست إشارة دخول"
     sym = a.get("sym", "")
@@ -245,6 +434,7 @@ def try_enter(a):
     r = a.get("rsi")
     if r is not None and r >= CFG["rsi_max"]: return skip(sym, f"RSI {r:.0f} مرتفع")
     if time.time() < S["pause_until"]: return skip(sym, "إيقاف مؤقت بعد وقفات خسارة متتالية")
+    if S.get("paused"): return skip(sym, "موقوف يدوي (/pause)")
     if S["day_start_equity"] and S["equity"] / S["day_start_equity"] - 1 <= CFG["daily_loss"]: return skip(sym, "حد الخسارة اليومية")
     if len(S["positions"]) >= CFG["max_pos"]: return skip(sym, "أقصى عدد صفقات مفتوحة")
     if any(p["sym"] == sym for p in S["positions"]): return skip(sym, "العملة عندها صفقة مفتوحة")
@@ -303,6 +493,16 @@ def manage():
         except Exception as e: health["last_error"] = repr(e)
         time.sleep(10)
 
+def positions_lines():
+    lines = []
+    for p in S["positions"]:
+        line = f"  · {p['sym'][:-4]} من {fmt_price(p['entry'])}"
+        try:
+            lp = live_price(p["sym"]); line += f" → الآن {fmt_price(lp)} ({100*(lp/p['entry']-1):+.1f}%)"
+        except Exception: pass
+        lines.append(line)
+    return lines
+
 # ---------- reporting ----------
 def summary():
     roll_day()
@@ -319,7 +519,7 @@ def summary():
              f"صفقات اليوم: {len(todays)} | رابحة: {wins} | نتيجة اليوم: {pnl:+.2f}$",
              f"من بداية التجربة: {len(S['closed'])} صفقة | رابحة: {allw} ({100*allw/max(1,len(S['closed'])):.0f}%)" ]
     if S["positions"]:
-        lines.append("مفتوحة الآن: " + "، ".join(f"{p['sym'][:-4]} من {fmt_price(p['entry'])}" for p in S["positions"]))
+        lines.append("مفتوحة الآن:"); lines += positions_lines()
     todays_skips = [s for s in S["skips"] if datetime.fromtimestamp(s["ts"], TZ).strftime("%Y-%m-%d") == S["day"]]
     if todays_skips:
         lines.append(f"تنبيهات اتخطّت اليوم: {len(todays_skips)}")
@@ -368,7 +568,8 @@ def main():
     threading.Thread(target=manage, daemon=True).start()
     threading.Thread(target=reporter, daemon=True).start()
     threading.Thread(target=regime_loop, daemon=True).start()
-    print(f"MV2 paper trader v2 on :{PORT}, equity ${S['equity']:.2f}, regime {REGIME['state']}")
+    threading.Thread(target=tg_poll, daemon=True).start()   # MV2's OWN bot token only; 409-safe
+    print(f"MV2 paper trader v2.2 on :{PORT}, equity ${S['equity']:.2f}, regime {REGIME['state']}")
     ThreadingHTTPServer(("0.0.0.0", PORT), H).serve_forever()
 
 if __name__ == "__main__": main()
