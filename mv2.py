@@ -1,6 +1,15 @@
 #!/usr/bin/env python3
-"""MV2 paper trader v2.5.1. Receives 🚀 alerts from MV1 over HTTP and simulates trades at REAL live Binance prices.
+"""MV2 paper trader v2.5.2. Receives 🚀 alerts from MV1 over HTTP and simulates trades at REAL live Binance prices.
 PAPER ONLY: no exchange keys, no real orders, no real money. The point is to measure the strategy for 2-3 weeks.
+
+v2.5.2 (Dec 7):
+- Crash guard now lifts early on a REAL recovery: BTC >= +2.5% off its 24h low AND a >= +1% hour.
+  Measured on the full window: the plain 24h guard held 29h and 22.6h+ through rebounds; a weak lift
+  rule (+1.5% bounce + flat hour) re-enters into dead-cat bounces (PF 0.23, n=29) while the strong
+  rule releases into winners (86% win, PF 7.3, n=7). Same rule ships in MV1 v7.6 so the bots agree.
+- Shadow radar widened: scans every USDT pair above $300k 24h volume (was $2M, top-80). First legs
+  start in dead coins (GUSDT: $0.1M pre-pump volume, invisible to the $2M floor until +34% up).
+  Measurement only; nothing else changed.
 
 v2.5.1 (Dec 7, portfolio replay of all 294 entry candidates Nov 25 - Dec 5, v2.5 exit mechanics):
 - Cluster guard REMOVED. With the crash guard active it blocked ZERO candidates in 10 days (crash-day
@@ -75,12 +84,14 @@ CFG = dict(min_strength=5, rsi_max=80.0,
            hi_strength=8,
            max_pos=3, daily_loss=-0.05, max_spread=0.0015,
            max_deploy=0.90,     # total open notional may not exceed 90% of equity
-           guard_btc24=-3.0,    # crash guard: BTC 24h change <= this -> no new entries at all
+           guard_btc24=-3.0,    # crash guard: BTC 24h change <= this -> no new entries ...
+           guard_rec_bounce=2.5,#   ... UNLESS a real recovery: bounced this % off the 24h low ...
+           guard_rec_1h=1.0,    #   ... AND the last hour is at least this strong
            consec_sl_pause=3, pause_hours=12, fee=0.001,
            # shadow radar (v2.5.1): measurement only, never trades, never alerts
            radar_move=3.0,      # fresh leg = +this % over the last 30 min (5m bars) ...
-           radar_top=80,        #   ... scanned over the top-this-many USDT pairs by 24h quote volume
-           radar_min_qvol=2e6,  # liquidity floor for the scan (same as MV1)
+           radar_top=250,       #   ... scanned over the top-this-many USDT pairs by 24h quote volume
+           radar_min_qvol=3e5,  # liquidity floor (v2.5.2: widened from $2M - first legs start in dead coins)
            radar_max_open=25,   # cap on concurrent shadow positions
            radar_keep=500,      # max closed shadow records kept in state
            radar_every=300,     # scan interval seconds
@@ -232,7 +243,7 @@ def settings_text():
         f"وقف الخسارة: {c['sl']*100:.0f}% | الوقف المتحرك: بيتفعل بعد +{c['trail_act']:.0f}% وبيحمي 75% من القمة",
         f"أقصى مدة للصفقة: {c['time_stop_min']} دقيقة | مخاطرة الصفقة: {c['risk_frac']*100:.1f}% من الرصيد ({c['risk_frac_hi']*100:.1f}% للإشارات {c['hi_strength']}+/10)",
         f"أقصى صفقات مفتوحة: {c['max_pos']} | حد الخسارة اليومية: {c['daily_loss']*100:.0f}%",
-        f"حارس الانهيار: لو البيتكوين نازل {abs(c['guard_btc24']):.0f}%+ خلال 24 ساعة، بدون دخول نهائياً",
+        f"حارس الانهيار: لو البيتكوين نازل {abs(c['guard_btc24']):.0f}%+ خلال 24 ساعة، بدون دخول - بيرفع لو BTC ارتد +{c['guard_rec_bounce']:.1f}% من القاع بساعة قوية +{c['guard_rec_1h']:.0f}%",
         f"الحركات الكبيرة (≥{c['big_move']:.0f}%): الوقف المتحرك بيتفعل بعد +{c['trail_act_big']:.0f}% بدل +{c['trail_act']:.0f}%",
         "ورقي فقط، بدون فلوس حقيقية."]))
 
@@ -422,9 +433,16 @@ def regime_loop():
     while True:
         refresh_regime(); time.sleep(300)
 def regime_blocked():
-    """v2.5: the ONLY market gate is the crash guard: BTC 24h change <= guard_btc24."""
-    btc24 = REGIME.get("detail", {}).get("btc24")
-    return btc24 is not None and btc24 <= CFG["guard_btc24"]
+    """v2.5.2: crash guard with a real-recovery lift: blocked while BTC 24h change <= guard_btc24,
+    UNLESS BTC bounced >= guard_rec_bounce off the 24h low AND printed a >= guard_rec_1h hour
+    (the lift rule that won in the replay, PF 7.3; weaker lift rules re-entered into PF 0.23)."""
+    d = REGIME.get("detail") or {}
+    btc24 = d.get("btc24")
+    if btc24 is None or btc24 > CFG["guard_btc24"]: return False
+    bounce = d.get("btc_bounce") or 0
+    h1 = d.get("btc1h") if d.get("btc1h") is not None else -99
+    if bounce >= CFG["guard_rec_bounce"] and h1 >= CFG["guard_rec_1h"]: return False
+    return True
 REG_AR = {"trade": "تداول عادي", "reduced": "سوق ضعيف", "no_trade": "سوق منهار"}
 
 # ---------- entry filters ----------
