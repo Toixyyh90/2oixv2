@@ -1,6 +1,20 @@
 #!/usr/bin/env python3
-"""MV2 paper trader v2.5. Receives 🚀 alerts from MV1 over HTTP and simulates trades at REAL live Binance prices.
+"""MV2 paper trader v2.5.1. Receives 🚀 alerts from MV1 over HTTP and simulates trades at REAL live Binance prices.
 PAPER ONLY: no exchange keys, no real orders, no real money. The point is to measure the strategy for 2-3 weeks.
+
+v2.5.1 (Dec 7, portfolio replay of all 294 entry candidates Nov 25 - Dec 5, v2.5 exit mechanics):
+- Cluster guard REMOVED. With the crash guard active it blocked ZERO candidates in 10 days (crash-day
+  clusters are already stopped by the crash guard: 94 blocks). A time window does not pick coins.
+- max_pos 2 -> 3 with risk per trade 1.2% (base) / 1.6% (strength >= 8), was 1.5%/2%. What actually
+  limited the bot to 2 concurrent trades was the 90% deployed-notional cap at 1.5% risk ($37.5 per trade
+  on $100): two trades already used 75-88% of capital. 1.2% risk = $30 notional, so 3 slots genuinely
+  fit. Replay: only 3 moments in 10 days ever had a 3rd quality candidate; the extra trades are roughly
+  breakeven ($109.6 vs $113.8, PF 1.54 vs 1.65, within noise on n~41). Neutral-to-slightly-negative in
+  the backtest, shipped because the user wants opportunity-based selection and it costs nothing certain.
+- Shadow radar: logging-only scanner for fresh +3% first legs market-wide. Simulates each with the same
+  exits (paper shadow ledger, NO alerts, NO real entries), shown in /summary and the daily report. Its
+  job: settle the "enter on the first pump leg?" question with live forward data, after backtests kept
+  failing out-of-sample (survivorship bias).
 
 v2.5 (Dec 7, full 11.5-day replay: 298 MV1 alerts, 146 gate-passing trades, Nov 25 - Dec 5):
 - Crash guard: BTC 24h change <= guard_btc24 (-3%) blocks ALL new entries, no exceptions. Evidence:
@@ -56,15 +70,20 @@ CFG = dict(min_strength=5, rsi_max=80.0,
            big_move=5.0,        # alert move % that marks a runner (backtest: +3.03%/trade vs +1.85%)
            trail_give=0.25,     # give back at most 25% of the peak gain (stop = 75% of peak)
            time_stop_min=180,   # dead trade after 3h: free the slot
-           risk_frac=0.015,     # 1.5% of equity risked per trade (notional = risk / stop distance)
-           risk_frac_hi=0.02,   # 2% on strength >= hi_strength (conviction trades)
+           risk_frac=0.012,     # 1.2% of equity risked per trade (notional = risk / stop distance)
+           risk_frac_hi=0.016,  # 1.6% on strength >= hi_strength (conviction trades)
            hi_strength=8,
-           max_pos=2, daily_loss=-0.05, max_spread=0.0015,
+           max_pos=3, daily_loss=-0.05, max_spread=0.0015,
            max_deploy=0.90,     # total open notional may not exceed 90% of equity
            guard_btc24=-3.0,    # crash guard: BTC 24h change <= this -> no new entries at all
-           cluster_max=2,       # cluster guard: at most this many new entries ...
-           cluster_window=1800, #   ... per rolling this many seconds
            consec_sl_pause=3, pause_hours=12, fee=0.001,
+           # shadow radar (v2.5.1): measurement only, never trades, never alerts
+           radar_move=3.0,      # fresh leg = +this % over the last 30 min (5m bars) ...
+           radar_top=80,        #   ... scanned over the top-this-many USDT pairs by 24h quote volume
+           radar_min_qvol=2e6,  # liquidity floor for the scan (same as MV1)
+           radar_max_open=25,   # cap on concurrent shadow positions
+           radar_keep=500,      # max closed shadow records kept in state
+           radar_every=300,     # scan interval seconds
            # chart-style quality gate:
            gate_chg2h=10.0,     # reject if the coin already ran more than this % in the last 2h (late entry)
            gate_room=3.0,       # reject if less than this % below the 24h high, UNLESS breaking out above it
@@ -89,7 +108,8 @@ START_EQUITY = float(os.environ.get("PAPER_EQUITY", "100"))   # the $100 paper e
 S = {"equity": START_EQUITY, "positions": [], "closed": [], "skips": [],
      "day": "", "day_start_equity": 0.0, "consec_sl": 0, "pause_until": 0.0, "last_report": "",
      "vol_days": {}, "dom_hist": [], "start_ts": 0.0, "start_equity": START_EQUITY, "legacy": None,
-     "tg_offset": 0, "paused": False}
+     "tg_offset": 0, "paused": False,
+     "radar": {"open": [], "closed": []}}   # shadow first-leg ledger (v2.5.1): measurement only
 health = {"started": time.time(), "alerts_in": 0, "entries": 0, "last_error": ""}
 REGIME = {"score": 0, "state": "trade", "detail": {}, "ts": 0.0, "note": "لم يُقرأ بعد"}
 
@@ -211,7 +231,7 @@ def settings_text():
         f"أقل قوة إشارة: {c['min_strength']}/10 | أقصى RSI: {c['rsi_max']:.0f}",
         f"وقف الخسارة: {c['sl']*100:.0f}% | الوقف المتحرك: بيتفعل بعد +{c['trail_act']:.0f}% وبيحمي 75% من القمة",
         f"أقصى مدة للصفقة: {c['time_stop_min']} دقيقة | مخاطرة الصفقة: {c['risk_frac']*100:.1f}% من الرصيد ({c['risk_frac_hi']*100:.1f}% للإشارات {c['hi_strength']}+/10)",
-        f"أقصى صفقات مفتوحة: {c['max_pos']} | أقصى دخول: {c['cluster_max']} صفقات كل {c['cluster_window']//60} دقيقة | حد الخسارة اليومية: {c['daily_loss']*100:.0f}%",
+        f"أقصى صفقات مفتوحة: {c['max_pos']} | حد الخسارة اليومية: {c['daily_loss']*100:.0f}%",
         f"حارس الانهيار: لو البيتكوين نازل {abs(c['guard_btc24']):.0f}%+ خلال 24 ساعة، بدون دخول نهائياً",
         f"الحركات الكبيرة (≥{c['big_move']:.0f}%): الوقف المتحرك بيتفعل بعد +{c['trail_act_big']:.0f}% بدل +{c['trail_act']:.0f}%",
         "ورقي فقط، بدون فلوس حقيقية."]))
@@ -228,6 +248,7 @@ def do_reset():
     S["equity"] = START_EQUITY; S["positions"] = []; S["closed"] = []; S["skips"] = []
     S["start_ts"] = time.time(); S["start_equity"] = START_EQUITY
     S["consec_sl"] = 0; S["pause_until"] = 0.0; S["paused"] = False; S["day"] = ""; S["day_start_equity"] = 0.0
+    S["radar"] = {"open": [], "closed": []}
     save()
 
 def balance_text():
@@ -463,11 +484,6 @@ def _try_enter(a):
     if time.time() - REGIME.get("ts", 0) > 120: refresh_regime()   # fresh read on every signal
     if regime_blocked():
         return skip(sym, f"حارس الانهيار: BTC {REGIME['detail']['btc24']:+.1f}% خلال 24 ساعة، بدون دخول نهائياً")
-    now = time.time()
-    recent = sum(1 for p in S["positions"] if now - p["ts"] < CFG["cluster_window"]) + \
-             sum(1 for c in S["closed"] if now - c["ts"] < CFG["cluster_window"])
-    if recent >= CFG["cluster_max"]:
-        return skip(sym, f"حارس التكتلات: {recent} صفقات خلال {CFG['cluster_window']//60} دقيقة، استنّى")
     if not spread_ok(sym): return skip(sym, "السبريد واسع")
     entry = live_price(sym)          # honest paper fill: the live price when MV2 reacts, not the alert price
     why_not = chart_gate(sym, entry)
@@ -523,6 +539,92 @@ def manage():
         except Exception as e: health["last_error"] = repr(e)
         time.sleep(10)
 
+# ---------- shadow radar (v2.5.1): logs what first legs do, never trades, never alerts ----------
+RADAR_STABLES = ("USDC", "FDUSD", "TUSD", "DAI", "USDP", "EUR", "GBP", "AEUR", "USD1", "BFUSD")
+
+def rsi14(closes):
+    if len(closes) < 15: return 50.0
+    gains, losses = [], []
+    for a, b in zip(closes[-15:-1], closes[-14:]):
+        d = b - a; gains.append(max(d, 0.0)); losses.append(max(-d, 0.0))
+    ag, al = sum(gains) / 14, sum(losses) / 14
+    if al == 0: return 100.0
+    return 100 - 100 / (1 + ag / al)
+
+def radar_scan(tickers):
+    """One scan pass. tickers = full /api/v3/ticker/24hr list. Detects FRESH +radar_move% 30-min legs
+    in the top-volume USDT pairs and opens a shadow paper position on each. Returns new detections."""
+    if S.get("paused"): return 0
+    rad = S.setdefault("radar", {"open": [], "closed": []})
+    btc24 = next((float(t["priceChangePercent"]) for t in tickers if t["symbol"] == "BTCUSDT"), None)
+    cands = [t for t in tickers if t["symbol"].endswith("USDT")
+             and not t["symbol"].startswith(RADAR_STABLES)
+             and float(t.get("quoteVolume", 0)) >= CFG["radar_min_qvol"]]
+    cands.sort(key=lambda t: -float(t["quoteVolume"]))
+    found = 0
+    now = time.time()
+    for t in cands[:CFG["radar_top"]]:
+        sym = t["symbol"]
+        if sym == "BTCUSDT" or any(p["sym"] == sym for p in rad["open"]): continue
+        if len(rad["open"]) >= CFG["radar_max_open"]: break
+        try: k = get("/api/v3/klines", symbol=sym, interval="5m", limit=10)
+        except Exception: continue
+        if len(k) < 10: continue
+        if now - int(k[-1][6]) / 1000.0 > 600: continue   # stale data, skip
+        c = [float(x[4]) for x in k]
+        move_now = (c[-1] / c[-7] - 1) * 100
+        move_prev = (c[-2] / c[-8] - 1) * 100
+        if move_now < CFG["radar_move"] or move_prev >= CFG["radar_move"]: continue   # not fresh
+        entry = c[-1]
+        rad["open"].append({"sym": sym, "entry": entry, "ts": now, "peak": entry,
+                            "sl": entry * (1 + CFG["sl"]), "move": round(move_now, 2),
+                            "chg24": round(float(t["priceChangePercent"]), 2), "btc24": btc24,
+                            "rsi": round(rsi14(c), 1), "big": move_now >= CFG["big_move"]})
+        found += 1
+    if found: save()
+    return found
+
+def radar_exits(px_map):
+    """Mirror of check_exits for shadow positions, priced from the ticker map. px_map: sym -> last price."""
+    rad = S.setdefault("radar", {"open": [], "closed": []})
+    now = time.time()
+    for pos in list(rad["open"]):
+        price = px_map.get(pos["sym"])
+        if not price: continue
+        pos["peak"] = max(pos.get("peak") or pos["entry"], price)
+        why = None
+        if price <= pos["sl"]: why = "sl"
+        else:
+            pk = (pos["peak"] / pos["entry"] - 1) * 100
+            act = CFG["trail_act_big"] if pos.get("big") else CFG["trail_act"]
+            if pk >= act and price <= pos["entry"] * (1 + (pk - CFG["trail_give"] * pk) / 100): why = "trail"
+            elif now - pos["ts"] >= CFG["time_stop_min"] * 60: why = "time"
+        if why:
+            rec = dict(pos); rec.update(exit=price, pnl_pct=round((price / pos["entry"] - 1 - FEES) * 100, 2),
+                                        why=why, ts_exit=now)
+            rad["closed"].append(rec); rad["open"] = [p for p in rad["open"] if p is not pos]
+    rad["closed"] = rad["closed"][-CFG["radar_keep"]:]
+
+def radar_loop():
+    while True:
+        try:
+            tickers = get("/api/v3/ticker/24hr")
+            if isinstance(tickers, list):
+                radar_scan(tickers)
+                radar_exits({t["symbol"]: float(t["lastPrice"]) for t in tickers if "lastPrice" in t})
+                save()
+        except Exception as e: health["last_error"] = repr(e)
+        time.sleep(CFG["radar_every"])
+
+def radar_lines():
+    rad = S.get("radar", {"open": [], "closed": []})
+    todays = [c for c in rad["closed"] if datetime.fromtimestamp(c["ts_exit"], TZ).strftime("%Y-%m-%d") == S["day"]]
+    wins = sum(1 for c in todays if c["pnl_pct"] > 0)
+    allc = rad["closed"]; allw = sum(1 for c in allc if c["pnl_pct"] > 0)
+    avg = sum(c["pnl_pct"] for c in allc) / max(1, len(allc))
+    return [f"📡 الرادار الصامت (قياس بس، مش صفقات): اليوم {len(todays)} رجل أولى، رابحة {wins} | مفتوحة {len(rad['open'])}",
+            f"   من البداية: {len(allc)} | رابحة {allw} ({100*allw/max(1,len(allc)):.0f}%) | متوسط {avg:+.2f}% للصفقة"]
+
 def positions_lines():
     lines = []
     for p in S["positions"]:
@@ -555,6 +657,7 @@ def summary():
         lines.append(f"تنبيهات اتخطّت اليوم: {len(todays_skips)}")
         for s in todays_skips[-3:]:
             lines.append(f"  · {s['sym'][:-4]}: {s['reason']}")
+    lines += radar_lines()
     return "\n".join(lines)
 
 def reporter():
@@ -577,7 +680,9 @@ class H(BaseHTTPRequestHandler):
         if self.path == "/healthz":
             self._json(200, {"ok": True, "equity": S["equity"], "open": len(S["positions"]), "closed": len(S["closed"]),
                              "entries": health["entries"], "skips": len(S["skips"]),
-                             "regime": {"state": REGIME["state"], "score": REGIME["score"], "note": REGIME["note"], "ts": REGIME["ts"]}})
+                             "regime": {"state": REGIME["state"], "score": REGIME["score"], "note": REGIME["note"], "ts": REGIME["ts"]},
+                             "radar": {"open": len(S.get("radar", {}).get("open", [])),
+                                       "closed": len(S.get("radar", {}).get("closed", []))}})
         elif self.path == "/summary":
             self._json(200, {"text": summary()})
         else:
@@ -598,8 +703,9 @@ def main():
     threading.Thread(target=manage, daemon=True).start()
     threading.Thread(target=reporter, daemon=True).start()
     threading.Thread(target=regime_loop, daemon=True).start()
+    threading.Thread(target=radar_loop, daemon=True).start()
     threading.Thread(target=tg_poll, daemon=True).start()   # MV2's OWN bot token only; 409-safe
-    print(f"MV2 paper trader v2.5 on :{PORT}, equity ${S['equity']:.2f}, regime {REGIME['state']}")
+    print(f"MV2 paper trader v2.5.1 on :{PORT}, equity ${S['equity']:.2f}, regime {REGIME['state']}")
     ThreadingHTTPServer(("0.0.0.0", PORT), H).serve_forever()
 
 if __name__ == "__main__": main()
