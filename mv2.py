@@ -1,10 +1,23 @@
 #!/usr/bin/env python3
-"""MV2 paper trader v2.3. Receives 🚀 alerts from MV1 over HTTP and simulates trades at REAL live Binance prices.
+"""MV2 paper trader v2.5. Receives 🚀 alerts from MV1 over HTTP and simulates trades at REAL live Binance prices.
 PAPER ONLY: no exchange keys, no real orders, no real money. The point is to measure the strategy for 2-3 weeks.
 
-v2.3 (Dec 5): full command set on MV2's own bot: /balance /status /positions /history /pnl /market /stats
-/settings /pause /resume /reset (two-step, never accidental) /start /help, plus a reply keyboard.
-v2.2: MV2 polls its OWN Telegram bot token (separate bot from MV1), 409-safe.
+v2.5 (Dec 7, full 11.5-day replay: 298 MV1 alerts, 146 gate-passing trades, Nov 25 - Dec 5):
+- Crash guard: BTC 24h change <= guard_btc24 (-3%) blocks ALL new entries, no exceptions. Evidence:
+  101 crash-day trades won only 32% and averaged -2.09% (PF 0.27) across three independent crash days;
+  guarding turns $63 into $108 with max drawdown -5% instead of -45%. Timing verified on live data:
+  locks Dec 4 15:00 UTC, releases Dec 6 00:00 UTC, BEFORE the Dec 6 winners were entered. This REPLACES
+  v2.4's weak-market selection filter, which failed out-of-sample on real crash days (PF 0.19).
+- Cluster guard: max 2 new entries per rolling 30 min. Evidence: entries made when 3+ alerts fire
+  within 30 min average -2.95% (PF 0.13, n=75, a dead-cat-bounce pattern); isolated entries PF 1.46.
+- Sizing: risk 1.5% of equity per trade (was 1%), 2% on strength >= 8. On the guarded set: 1.5% -> $111,
+  2% -> $115 (max DD -5.7% / -7.5%). Deployed notional capped at 90% of equity, max_pos 2.
+- Daily loss entry-block raised to -5% (user decision Dec 7).
+- Rejected with data (kept out): wider stops (PF 1.07-1.47 vs 1.60 at -4%), volatility-adaptive stops
+  (1.40), pullback entries (1.26 vs 1.60), skipping huge-candle alerts (n=1), partial holds, wide targets.
+- Regime scoring kept for DISPLAY only (summary//market); it no longer changes size or blocks entries.
+- Tiered exits kept: alerts with move >= big_move (5%) trail after +6% instead of +3%; stop stays -4%
+  for BOTH tiers.
 
 v2.1 (Dec 5, live evidence): the HTTP server is threaded, and a real burst of 27 MV1 alerts produced 8
 concurrent entries although max_pos=3 (8 threads passed the position-count check together). Entries are
@@ -39,9 +52,18 @@ CFG = dict(min_strength=5, rsi_max=80.0,
            # exits (backtested on 165 real alerts): hard stop, then trail once the trade proves itself
            sl=-0.04,            # hard stop: the trade idea is wrong, get out. Never widened, never averaged down.
            trail_act=3.0,       # trailing activates once the position peaks at +3%
+           trail_act_big=6.0,   # runner tier (move >= big_move): activate at +6%, they retrace deeper first
+           big_move=5.0,        # alert move % that marks a runner (backtest: +3.03%/trade vs +1.85%)
            trail_give=0.25,     # give back at most 25% of the peak gain (stop = 75% of peak)
            time_stop_min=180,   # dead trade after 3h: free the slot
-           risk_frac=0.01, max_pos=3, daily_loss=-0.03, max_spread=0.0015,
+           risk_frac=0.015,     # 1.5% of equity risked per trade (notional = risk / stop distance)
+           risk_frac_hi=0.02,   # 2% on strength >= hi_strength (conviction trades)
+           hi_strength=8,
+           max_pos=2, daily_loss=-0.05, max_spread=0.0015,
+           max_deploy=0.90,     # total open notional may not exceed 90% of equity
+           guard_btc24=-3.0,    # crash guard: BTC 24h change <= this -> no new entries at all
+           cluster_max=2,       # cluster guard: at most this many new entries ...
+           cluster_window=1800, #   ... per rolling this many seconds
            consec_sl_pause=3, pause_hours=12, fee=0.001,
            # chart-style quality gate:
            gate_chg2h=10.0,     # reject if the coin already ran more than this % in the last 2h (late entry)
@@ -52,14 +74,10 @@ CFG = dict(min_strength=5, rsi_max=80.0,
            reg_breadth=0.30,    # +1 if fewer than 30% of all USDT pairs are green on 24h
            reg_altrel=-1.5,     # +1 if the median alt is this many pts behind BTC on 24h
            reg_usdt_dom=0.3,    # +1 if USDT dominance rose this many pts in 24h (needs ~1 day of built history)
-           reg_reduced=2,       # score >= this: half size
-           reg_no_trade=4,      # score >= this: no new entries (EXTREME only: deep BTC crash + dead breadth
-                                #   + weak alts + USDT dominance rising). Live evidence Dec 5: blocking at
-                                #   score 3 refused MEMEUSDT, which then ran +30%. Backtest agreed: the
-                                #   deepest-red days produced the BEST bounce trades (+1.77%/trade, n=12).
-           reg_reduced_risk=0.5,# size multiplier in reduced mode
-           reg_exc_strength=8,  # exceptional signals (strength >= this) still enter at reduced size
-                                #   even on no_trade days: a truly exceptional setup is never skipped
+           reg_reduced=2,       # score >= this: state shows "reduced" (display only since v2.5)
+           reg_no_trade=4,      # score >= this: state shows "no_trade" (display only since v2.5).
+                                #   The actual entry gate is the crash guard (guard_btc24): v2.5 replay
+                                #   showed score-based blocking was both too late and too leaky.
            # intra-day recovery: the market can turn mid-day, so the gate must unlock too.
            # each recovery signal REMOVES one risk point (re-evaluated every 5 min and on every signal):
            rec_btc_bounce=1.5,  # BTC bounced this % off its 24h low
@@ -161,8 +179,11 @@ def pnl_text():
 
 def market_text():
     age = int(time.time() - REGIME.get("ts", 0)) if REGIME.get("ts") else -1
-    how = {"trade": "دخول بحجم كامل", "reduced": "دخول بنصف حجم",
-           "no_trade": "بدون دخول جديد (الإشارات الاستثنائية 8/10+ بتدخل نصف حجم)"}[REGIME["state"]]
+    btc24 = REGIME.get("detail", {}).get("btc24")
+    if btc24 is not None and btc24 <= CFG["guard_btc24"]:
+        how = f"الدخول مقفول تماماً: البيتكوين نازل {btc24:+.1f}% خلال 24 ساعة (حارس الانهيار)"
+    else:
+        how = f"الدخول مفتوح عادي، وبيتقفل تماماً بس لو البيتكوين نزل {abs(CFG['guard_btc24']):.0f}% أو أكتر خلال 24 ساعة"
     seen = f"آخر قراءة من {age} ثانية" if age >= 0 else "لم تُقرأ بعد"
     return (f"📉 قراءة السوق: {REG_AR[REGIME['state']]} (درجة {REGIME['score']})\n{REGIME['note']}\n"
             f"الوضع ده يعني: {how}.\n{seen}، وبتتجدد كل 5 دقايق ومع كل إشارة جديدة.")
@@ -189,9 +210,10 @@ def settings_text():
         "⚙️ إعدادات MV2 الحالية:",
         f"أقل قوة إشارة: {c['min_strength']}/10 | أقصى RSI: {c['rsi_max']:.0f}",
         f"وقف الخسارة: {c['sl']*100:.0f}% | الوقف المتحرك: بيتفعل بعد +{c['trail_act']:.0f}% وبيحمي 75% من القمة",
-        f"أقصى مدة للصفقة: {c['time_stop_min']} دقيقة | مخاطرة الصفقة: {c['risk_frac']*100:.1f}% من الرصيد ({c['reg_reduced_risk']*100:.1f}% في السوق الضعيف)",
-        f"أقصى صفقات مفتوحة: {c['max_pos']} | حد الخسارة اليومية: {c['daily_loss']*100:.0f}%",
-        f"قراءة السوق: حجم مخفّض من {c['reg_reduced']} نقاط، بدون تداول من {c['reg_no_trade']} | الاستثنائية بتدخل من قوة {c['reg_exc_strength']}/10",
+        f"أقصى مدة للصفقة: {c['time_stop_min']} دقيقة | مخاطرة الصفقة: {c['risk_frac']*100:.1f}% من الرصيد ({c['risk_frac_hi']*100:.1f}% للإشارات {c['hi_strength']}+/10)",
+        f"أقصى صفقات مفتوحة: {c['max_pos']} | أقصى دخول: {c['cluster_max']} صفقات كل {c['cluster_window']//60} دقيقة | حد الخسارة اليومية: {c['daily_loss']*100:.0f}%",
+        f"حارس الانهيار: لو البيتكوين نازل {abs(c['guard_btc24']):.0f}%+ خلال 24 ساعة، بدون دخول نهائياً",
+        f"الحركات الكبيرة (≥{c['big_move']:.0f}%): الوقف المتحرك بيتفعل بعد +{c['trail_act_big']:.0f}% بدل +{c['trail_act']:.0f}%",
         "ورقي فقط، بدون فلوس حقيقية."]))
 
 RESET_REQ = {"ts": 0.0}
@@ -379,10 +401,10 @@ def regime_loop():
     while True:
         refresh_regime(); time.sleep(300)
 def regime_blocked():
-    return REGIME["state"] == "no_trade"
-def regime_size_mult():
-    return CFG["reg_reduced_risk"] if REGIME["state"] == "reduced" else 1.0
-REG_AR = {"trade": "تداول عادي", "reduced": "حجم مخفّض", "no_trade": "بدون تداول"}
+    """v2.5: the ONLY market gate is the crash guard: BTC 24h change <= guard_btc24."""
+    btc24 = REGIME.get("detail", {}).get("btc24")
+    return btc24 is not None and btc24 <= CFG["guard_btc24"]
+REG_AR = {"trade": "تداول عادي", "reduced": "سوق ضعيف", "no_trade": "سوق منهار"}
 
 # ---------- entry filters ----------
 def spread_ok(sym):
@@ -439,23 +461,30 @@ def _try_enter(a):
     if len(S["positions"]) >= CFG["max_pos"]: return skip(sym, "أقصى عدد صفقات مفتوحة")
     if any(p["sym"] == sym for p in S["positions"]): return skip(sym, "العملة عندها صفقة مفتوحة")
     if time.time() - REGIME.get("ts", 0) > 120: refresh_regime()   # fresh read on every signal
-    exceptional = (a.get("strength") or 0) >= CFG["reg_exc_strength"]
-    if regime_blocked() and not exceptional:
-        return skip(sym, f"قراءة السوق: {REG_AR['no_trade']} ({REGIME['note']})")
+    if regime_blocked():
+        return skip(sym, f"حارس الانهيار: BTC {REGIME['detail']['btc24']:+.1f}% خلال 24 ساعة، بدون دخول نهائياً")
+    now = time.time()
+    recent = sum(1 for p in S["positions"] if now - p["ts"] < CFG["cluster_window"]) + \
+             sum(1 for c in S["closed"] if now - c["ts"] < CFG["cluster_window"])
+    if recent >= CFG["cluster_max"]:
+        return skip(sym, f"حارس التكتلات: {recent} صفقات خلال {CFG['cluster_window']//60} دقيقة، استنّى")
     if not spread_ok(sym): return skip(sym, "السبريد واسع")
     entry = live_price(sym)          # honest paper fill: the live price when MV2 reacts, not the alert price
     why_not = chart_gate(sym, entry)
     if why_not: return skip(sym, why_not)
-    mult = regime_size_mult()
-    if regime_blocked() and exceptional: mult = CFG["reg_reduced_risk"]  # exceptional signal on a no_trade day
-    notional = S["equity"] * CFG["risk_frac"] * mult / abs(CFG["sl"])
+    rf = CFG["risk_frac_hi"] if (a.get("strength") or 0) >= CFG["hi_strength"] else CFG["risk_frac"]
+    notional = S["equity"] * rf / abs(CFG["sl"])
+    deployed = sum(p["notional"] for p in S["positions"])
+    if deployed + notional > S["equity"] * CFG["max_deploy"]:
+        return skip(sym, "رأس المال الورقي مشغول بالكامل")
     pos = {"sym": sym, "entry": entry, "notional": notional, "ts": time.time(), "peak": entry,
-           "sl": entry * (1 + CFG["sl"]), "strength": a.get("strength"), "regime": REGIME["state"]}
+           "sl": entry * (1 + CFG["sl"]), "strength": a.get("strength"), "regime": REGIME["state"],
+           "move": a.get("move"), "big": (a.get("move") or 0) >= CFG["big_move"]}
     S["positions"].append(pos); health["entries"] += 1; save()
-    if regime_blocked(): mode = f" | ⭐ إشارة استثنائية، دخلت بحجم مخفّض رغم سوق بدون تداول ({REGIME['note']})"
-    else: mode = "" if mult == 1.0 else f" | ⚠️ سوق ضعيف: حجم مخفّض ({REGIME['note']})"
+    act = CFG["trail_act_big"] if pos["big"] else CFG["trail_act"]
+    tier = f"🚀 حركة قوية ({a.get('move'):.1f}%): صفقة جريئة، الوقف المتحرك بيتفعل بعد +{act:.0f}%" if pos["big"] else f"بعد +{act:.0f}% وقف متحرك بيسيب الربح يكبر"
     send(f"📥 صفقة تجريبية: {sym[:-4]}/USDT عند {fmt_price(entry)}\n"
-         f"⭐ قوة {a.get('strength')}/10 | وقف {fmt_price(pos['sl'])} (-4%)، وبعد +3% وقف متحرك بيسيب الربح يكبر | حجم ${notional:.0f} (مخاطرة {mult*1:.1f}%){mode}")
+         f"⭐ قوة {a.get('strength')}/10 | وقف {fmt_price(pos['sl'])} (-4%)، {tier} | حجم ${notional:.0f} (مخاطرة {rf*100:.1f}%)")
     return True, "دخلت"
 
 # ---------- exits ----------
@@ -481,7 +510,8 @@ def check_exits():
         if price <= pos["sl"]:
             close(pos, price, "sl"); continue
         pk = (pos["peak"] / pos["entry"] - 1) * 100
-        if pk >= CFG["trail_act"]:
+        act = CFG["trail_act_big"] if pos.get("big") else CFG["trail_act"]
+        if pk >= act:
             stop = pos["entry"] * (1 + (pk - CFG["trail_give"] * pk) / 100)
             if price <= stop: close(pos, price, "trail"); continue
         if time.time() - pos["ts"] >= CFG["time_stop_min"] * 60:
@@ -569,7 +599,7 @@ def main():
     threading.Thread(target=reporter, daemon=True).start()
     threading.Thread(target=regime_loop, daemon=True).start()
     threading.Thread(target=tg_poll, daemon=True).start()   # MV2's OWN bot token only; 409-safe
-    print(f"MV2 paper trader v2.2 on :{PORT}, equity ${S['equity']:.2f}, regime {REGIME['state']}")
+    print(f"MV2 paper trader v2.5 on :{PORT}, equity ${S['equity']:.2f}, regime {REGIME['state']}")
     ThreadingHTTPServer(("0.0.0.0", PORT), H).serve_forever()
 
 if __name__ == "__main__": main()
