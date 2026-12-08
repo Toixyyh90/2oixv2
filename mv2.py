@@ -1,6 +1,16 @@
 #!/usr/bin/env python3
-"""MV2 paper trader v2.5.2. Receives 🚀 alerts from MV1 over HTTP and simulates trades at REAL live Binance prices.
+"""MV2 paper trader v2.6.0. Receives 🚀 alerts from MV1 over HTTP and simulates trades at REAL live Binance prices.
 PAPER ONLY: no exchange keys, no real orders, no real money. The point is to measure the strategy for 2-3 weeks.
+
+v2.6.0 (Dec 8, user instruction: no trailing stop; structure stop + estimated target):
+- Exits replaced: FIXED per-trade stop at entry - 2.5xATR(14,1m), bounded [2%,15%], plus a profit
+  TARGET and the 180-min time stop. No trailing. Target = 60th percentile of the MFE of the last 60
+  closed trades once >=30 exist (default 4.5% before that), clamped [2.5%,12%].
+- Backtest honesty (507 alerts, Nov 25 - Dec 7, fees+slippage, train/test): atr2.5/p60 target:
+  ALL $110.4 / TRN $106.9 / TST $103.3, PF ~1.6 in all three, win 56%, DD 4.6% (trail version was
+  $106.4 / $102.3 / $103.9, win 61%, DD 2.6%). Swing-low stops FAILED train (PF 0.95); wide fixed
+  stops flatten the bot (15% -> $102.0, 30% -> $100.5); pullback entries lose (PF 0.76 vs 1.10).
+- Shadow radar kept on the OLD exit rules (own constants) so its measurement series stays continuous.
 
 v2.5.2 (Dec 7):
 - Crash guard now lifts early on a REAL recovery: BTC >= +2.5% off its 24h low AND a >= +1% hour.
@@ -72,12 +82,11 @@ TZ = ZoneInfo("Africa/Khartoum")
 REPORT_HOUR = int(os.environ.get("REPORT_HOUR", "21"))   # daily summary, Khartoum time
 
 CFG = dict(min_strength=5, rsi_max=80.0,
-           # exits (backtested on 165 real alerts): hard stop, then trail once the trade proves itself
-           sl=-0.04,            # hard stop: the trade idea is wrong, get out. Never widened, never averaged down.
-           trail_act=3.0,       # trailing activates once the position peaks at +3%
-           trail_act_big=6.0,   # runner tier (move >= big_move): activate at +6%, they retrace deeper first
-           big_move=5.0,        # alert move % that marks a runner (backtest: +3.03%/trade vs +1.85%)
-           trail_give=0.25,     # give back at most 25% of the peak gain (stop = 75% of peak)
+           # exits v2.6: fixed structure stop (volatility-based) + estimated target, no trailing
+           stop_atr_mult=2.5,   # stop = entry - this many ATR(14,1m) ...
+           stop_min=0.02, stop_max=0.15,  # ... bounded: tighter than 2% is noise, wider than 15% flattens the bot (measured)
+           target_default=0.045,# profit target before enough own history: 4.5% (= measured p60 MFE, Nov25-Dec7)
+           target_lo=0.025, target_hi=0.12, target_window=60, target_min_n=30,
            time_stop_min=180,   # dead trade after 3h: free the slot
            risk_frac=0.012,     # 1.2% of equity risked per trade (notional = risk / stop distance)
            risk_frac_hi=0.016,  # 1.6% on strength >= hi_strength (conviction trades)
@@ -119,7 +128,7 @@ START_EQUITY = float(os.environ.get("PAPER_EQUITY", "100"))   # the $100 paper e
 S = {"equity": START_EQUITY, "positions": [], "closed": [], "skips": [],
      "day": "", "day_start_equity": 0.0, "consec_sl": 0, "pause_until": 0.0, "last_report": "",
      "vol_days": {}, "dom_hist": [], "start_ts": 0.0, "start_equity": START_EQUITY, "legacy": None,
-     "tg_offset": 0, "paused": False,
+     "tg_offset": 0, "paused": False, "mfe_hist": [],
      "radar": {"open": [], "closed": []}}   # shadow first-leg ledger (v2.5.1): measurement only
 health = {"started": time.time(), "alerts_in": 0, "entries": 0, "last_error": ""}
 REGIME = {"score": 0, "state": "trade", "detail": {}, "ts": 0.0, "note": "لم يُقرأ بعد"}
@@ -185,7 +194,7 @@ def positions_text():
 
 def history_text():
     if not S["closed"]: return "لسه ما قفلت أي صفقة من بداية التجربة."
-    ar = {"sl": "🔴 وقف خسارة", "trail": "🟢 وقف متحرك", "time": "⏱ انتهاء الوقت"}
+    ar = {"sl": "🔴 وقف خسارة", "tp": "🎯 هدف الربح", "trail": "🟢 وقف متحرك", "time": "⏱ انتهاء الوقت"}
     lines = [f"📜 آخر {min(10, len(S['closed']))} صفقات مقفولة (من {len(S['closed'])}):"]
     for c in S["closed"][-10:]:
         lines.append(f"  · {c['sym'][:-4]}: {fmt_price(c['entry'])} → {fmt_price(c['exit'])} | {c['pnl']:+.2f}$ ({c['pnl_pct']:+.1f}%) | {ar.get(c['why'], c['why'])}")
@@ -227,7 +236,7 @@ def stats_text():
              f"رابحة: {len(wins)} ({100*len(wins)/len(cl):.0f}%) | خاسرة: {len(losses)}"]
     if wins: lines.append(f"متوسط الرابحة: {sum(c['pnl'] for c in wins)/len(wins):+.2f}$")
     if losses: lines.append(f"متوسط الخاسرة: {sum(c['pnl'] for c in losses)/len(losses):+.2f}$")
-    ar = {"sl": "وقف خسارة", "trail": "وقف متحرك", "time": "انتهاء وقت"}
+    ar = {"sl": "وقف خسارة", "tp": "هدف ربح", "trail": "وقف متحرك", "time": "انتهاء وقت"}
     by = {}
     for c in cl: by.setdefault(c["why"], [0, 0.0]); by[c["why"]][0] += 1; by[c["why"]][1] += c["pnl"]
     lines.append("حسب سبب القفل: " + " | ".join(f"{ar.get(k, k)}: {v[0]} ({v[1]:+.2f}$)" for k, v in by.items()))
@@ -240,11 +249,11 @@ def settings_text():
     return ("\n".join([
         "⚙️ إعدادات MV2 الحالية:",
         f"أقل قوة إشارة: {c['min_strength']}/10 | أقصى RSI: {c['rsi_max']:.0f}",
-        f"وقف الخسارة: {c['sl']*100:.0f}% | الوقف المتحرك: بيتفعل بعد +{c['trail_act']:.0f}% وبيحمي 75% من القمة",
+        f"وقف الخسارة: ثابت من أول لحظة عند الدخول - {c['stop_atr_mult']}×ATR (بين {c['stop_min']*100:.0f}% و{c['stop_max']*100:.0f}%) | هدف الربح: بيتحسب من أداء آخر صفقات (دلوقتي {dynamic_target()*100:.1f}%)",
         f"أقصى مدة للصفقة: {c['time_stop_min']} دقيقة | مخاطرة الصفقة: {c['risk_frac']*100:.1f}% من الرصيد ({c['risk_frac_hi']*100:.1f}% للإشارات {c['hi_strength']}+/10)",
         f"أقصى صفقات مفتوحة: {c['max_pos']} | حد الخسارة اليومية: {c['daily_loss']*100:.0f}%",
         f"حارس الانهيار: لو البيتكوين نازل {abs(c['guard_btc24']):.0f}%+ خلال 24 ساعة، بدون دخول - بيرفع لو BTC ارتد +{c['guard_rec_bounce']:.1f}% من القاع بساعة قوية +{c['guard_rec_1h']:.0f}%",
-        f"الحركات الكبيرة (≥{c['big_move']:.0f}%): الوقف المتحرك بيتفعل بعد +{c['trail_act_big']:.0f}% بدل +{c['trail_act']:.0f}%",
+        "مافي وقف متحرك: الوقف والهدف ثابتين من أول لحظة.",
         "ورقي فقط، بدون فلوس حقيقية."]))
 
 RESET_REQ = {"ts": 0.0}
@@ -480,6 +489,26 @@ def chart_gate(sym, price):
 
 ENTRY_LOCK = threading.Lock()
 
+def atr14_1m(sym):
+    """ATR(14) on 1m closes right now; None if data unavailable."""
+    try:
+        k = get("/api/v3/klines", symbol=sym, interval="1m", limit=20)
+        if len(k) < 16: return None
+        h = [float(x[2]) for x in k[:-1]]; l = [float(x[3]) for x in k[:-1]]; c = [float(x[4]) for x in k[:-1]]
+        trs = [max(h[i] - l[i], abs(h[i] - c[i-1]), abs(l[i] - c[i-1])) for i in range(-14, 0)]
+        return sum(trs) / len(trs)
+    except Exception: return None
+
+def dynamic_target():
+    """Profit target = 60th percentile of the MFE (peak gain while open) of the last target_window
+    closed trades, once we have target_min_n of them; the measured default before that."""
+    hist = S.get("mfe_hist") or []
+    if len(hist) >= CFG["target_min_n"]:
+        w = sorted(hist[-CFG["target_window"]:])
+        p = w[int(0.6 * (len(w) - 1))]
+        return min(max(p, CFG["target_lo"]), CFG["target_hi"])
+    return CFG["target_default"]
+
 def try_enter(a):
     """a = alert payload from MV1. Returns (entered: bool, reason: str).
     Serialized: the HTTP server handles alerts on threads, and a burst of simultaneous alerts
@@ -506,19 +535,25 @@ def _try_enter(a):
     entry = live_price(sym)          # honest paper fill: the live price when MV2 reacts, not the alert price
     why_not = chart_gate(sym, entry)
     if why_not: return skip(sym, why_not)
+    # v2.6 structure stop: fixed from the start at entry - stop_atr_mult x ATR(14,1m), bounded.
+    atr = atr14_1m(sym)
+    if not atr or atr <= 0: return skip(sym, "تعذر حساب ATR للوقف")
+    dist = CFG["stop_atr_mult"] * atr / entry
+    if dist < CFG["stop_min"]: dist = CFG["stop_min"]
+    if dist > CFG["stop_max"]: dist = CFG["stop_max"]
+    sl = entry * (1 - dist)
+    tp_pct = dynamic_target()
     rf = CFG["risk_frac_hi"] if (a.get("strength") or 0) >= CFG["hi_strength"] else CFG["risk_frac"]
-    notional = S["equity"] * rf / abs(CFG["sl"])
+    notional = S["equity"] * rf / dist
     deployed = sum(p["notional"] for p in S["positions"])
     if deployed + notional > S["equity"] * CFG["max_deploy"]:
         return skip(sym, "رأس المال الورقي مشغول بالكامل")
     pos = {"sym": sym, "entry": entry, "notional": notional, "ts": time.time(), "peak": entry,
-           "sl": entry * (1 + CFG["sl"]), "strength": a.get("strength"), "regime": REGIME["state"],
-           "move": a.get("move"), "big": (a.get("move") or 0) >= CFG["big_move"]}
+           "sl": sl, "target": entry * (1 + tp_pct), "sl_pct": -dist, "tp_pct": tp_pct,
+           "strength": a.get("strength"), "regime": REGIME["state"], "move": a.get("move")}
     S["positions"].append(pos); health["entries"] += 1; save()
-    act = CFG["trail_act_big"] if pos["big"] else CFG["trail_act"]
-    tier = f"🚀 حركة قوية ({a.get('move'):.1f}%): صفقة جريئة، الوقف المتحرك بيتفعل بعد +{act:.0f}%" if pos["big"] else f"بعد +{act:.0f}% وقف متحرك بيسيب الربح يكبر"
     send(f"📥 صفقة تجريبية: {sym[:-4]}/USDT عند {fmt_price(entry)}\n"
-         f"⭐ قوة {a.get('strength')}/10 | وقف {fmt_price(pos['sl'])} (-4%)، {tier} | حجم ${notional:.0f} (مخاطرة {rf*100:.1f}%)")
+         f"⭐ قوة {a.get('strength')}/10 | وقف ثابت {fmt_price(sl)} ({-dist*100:.1f}%) | هدف {fmt_price(pos['target'])} (+{tp_pct*100:.1f}%) | حجم ${notional:.0f} (مخاطرة {rf*100:.1f}%)")
     return True, "دخلت"
 
 # ---------- exits ----------
@@ -530,24 +565,24 @@ def close(pos, price, why):
     if S["consec_sl"] >= CFG["consec_sl_pause"]:
         S["pause_until"] = time.time() + CFG["pause_hours"] * 3600; S["consec_sl"] = 0
     rec = dict(pos); rec.update(exit=price, pnl=round(pnl, 2), pnl_pct=round(pnl_frac * 100, 2), why=why, ts_exit=time.time())
-    S["closed"].append(rec); S["positions"] = [p for p in S["positions"] if p is not pos]; save()
-    ar = {"sl": "🔴 وقف خسارة", "trail": "🟢 وقف متحرك (الربح اتحمى)", "time": "⏱ خروج بانتهاء الوقت"}[why]
+    S["closed"].append(rec); S["positions"] = [p for p in S["positions"] if p is not pos]
+    mfe = (pos.get("peak") or pos["entry"]) / pos["entry"] - 1
+    S.setdefault("mfe_hist", []).append(round(mfe, 5)); S["mfe_hist"] = S["mfe_hist"][-200:]
+    save()
+    ar = {"sl": "🔴 وقف خسارة", "tp": "🎯 هدف الربح (اتحقق)", "trail": "🟢 وقف متحرك", "time": "⏱ خروج بانتهاء الوقت"}[why]
     send(f"{ar}: {pos['sym'][:-4]}/USDT خرجت عند {fmt_price(price)} | {pnl:+.2f}$ ({pnl_frac*100:+.1f}%)\nرأس المال الورقي: ${S['equity']:.2f}")
     return rec
 
 def check_exits():
-    """One pass over open positions: hard stop, trailing stop, time stop."""
+    """One pass over open positions: fixed stop, fixed target, time stop. No trailing (v2.6)."""
     for pos in list(S["positions"]):
         try: price = live_price(pos["sym"])
         except Exception: continue
         pos["peak"] = max(pos.get("peak") or pos["entry"], price)
         if price <= pos["sl"]:
             close(pos, price, "sl"); continue
-        pk = (pos["peak"] / pos["entry"] - 1) * 100
-        act = CFG["trail_act_big"] if pos.get("big") else CFG["trail_act"]
-        if pk >= act:
-            stop = pos["entry"] * (1 + (pk - CFG["trail_give"] * pk) / 100)
-            if price <= stop: close(pos, price, "trail"); continue
+        if pos.get("target") and price >= pos["target"]:
+            close(pos, price, "tp"); continue
         if time.time() - pos["ts"] >= CFG["time_stop_min"] * 60:
             close(pos, price, "time")
 
@@ -559,6 +594,9 @@ def manage():
 
 # ---------- shadow radar (v2.5.1): logs what first legs do, never trades, never alerts ----------
 RADAR_STABLES = ("USDC", "FDUSD", "TUSD", "DAI", "USDP", "EUR", "GBP", "AEUR", "USD1", "BFUSD")
+# Radar stays on the v2.5 exit rules (hard -4%, trail after +3%/+6% giving 25%, 180min) so its
+# measurement series stays continuous across the v2.6 exit redesign. Measurement only, never trades.
+RADAR_SL = -0.04; RADAR_ACT = 3.0; RADAR_ACT_BIG = 6.0; RADAR_BIG_MOVE = 5.0; RADAR_GIVE = 0.25
 
 def rsi14(closes):
     if len(closes) < 15: return 50.0
@@ -595,9 +633,9 @@ def radar_scan(tickers):
         if move_now < CFG["radar_move"] or move_prev >= CFG["radar_move"]: continue   # not fresh
         entry = c[-1]
         rad["open"].append({"sym": sym, "entry": entry, "ts": now, "peak": entry,
-                            "sl": entry * (1 + CFG["sl"]), "move": round(move_now, 2),
+                            "sl": entry * (1 + RADAR_SL), "move": round(move_now, 2),
                             "chg24": round(float(t["priceChangePercent"]), 2), "btc24": btc24,
-                            "rsi": round(rsi14(c), 1), "big": move_now >= CFG["big_move"]})
+                            "rsi": round(rsi14(c), 1), "big": move_now >= RADAR_BIG_MOVE})
         found += 1
     if found: save()
     return found
@@ -614,8 +652,8 @@ def radar_exits(px_map):
         if price <= pos["sl"]: why = "sl"
         else:
             pk = (pos["peak"] / pos["entry"] - 1) * 100
-            act = CFG["trail_act_big"] if pos.get("big") else CFG["trail_act"]
-            if pk >= act and price <= pos["entry"] * (1 + (pk - CFG["trail_give"] * pk) / 100): why = "trail"
+            act = RADAR_ACT_BIG if pos.get("big") else RADAR_ACT
+            if pk >= act and price <= pos["entry"] * (1 + (pk - RADAR_GIVE * pk) / 100): why = "trail"
             elif now - pos["ts"] >= CFG["time_stop_min"] * 60: why = "time"
         if why:
             rec = dict(pos); rec.update(exit=price, pnl_pct=round((price / pos["entry"] - 1 - FEES) * 100, 2),
